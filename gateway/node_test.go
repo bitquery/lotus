@@ -416,6 +416,9 @@ func TestGatewayEthBlockParamLookback(t *testing.T) {
 		{name: "latest with lookback", param: "latest", lookback: 100, checked: true},
 		{name: "latest with lookback short bound", param: "latest", lookback: 100, opts: []Option{WithMaxLookbackDuration(time.Minute)}, checked: true, wantErr: "lookbacks of more than"},
 		{name: "latest with lookback past genesis", param: "latest", lookback: 1 << 40, opts: []Option{WithMaxLookbackDuration(48 * time.Hour)}, checked: true},
+		{name: "recent number with lookback", param: "0xe", lookback: 1, checked: true},
+		{name: "recent number with lookback past bound", param: "0xd", lookback: 12, checked: true, wantErr: "lookbacks of more than"},
+		{name: "huge number with lookback", param: "0x10000000000", lookback: 1 << 40, checked: true, wantErr: "tipset height in future"},
 	} {
 		for _, c := range checkers {
 			t.Run(c.name+"/"+tc.name, func(t *testing.T) {
@@ -491,6 +494,59 @@ func TestGatewayEthEstimateGasLookback(t *testing.T) {
 				if tc.checked {
 					expectNetworkParams(mockV1, genesisTS)
 				}
+				if tc.wantErr == "" {
+					v.expect(mockV1, mockV2)
+				}
+				err := v.call(a)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+func TestGatewayEthFeeHistoryLookback(t *testing.T) {
+	ctx := context.Background()
+
+	// Height 1 is older than the default lookback bound; height 13 is within it.
+	lookbackTimestamp := uint64(time.Now().Unix()) - uint64(DefaultMaxLookbackDuration.Seconds())
+	tss := generateTipSets(15, lookbackTimestamp-buildconstants.BlockDelaySecs*10)
+	genesisTS := tss[0].MinTimestamp()
+
+	for _, tc := range []struct {
+		name     string
+		blkCount ethtypes.EthUint64
+		newest   string
+		wantErr  string
+	}{
+		{name: "recent range", blkCount: 1, newest: "0xe"},
+		{name: "old newest", blkCount: 1, newest: "0x1", wantErr: "lookbacks of more than"},
+		{name: "recent newest reaching past bound", blkCount: 12, newest: "0xd", wantErr: "lookbacks of more than"},
+	} {
+		raw, err := json.Marshal([]interface{}{tc.blkCount, tc.newest})
+		require.NoError(t, err)
+
+		for _, v := range []struct {
+			name   string
+			expect func(v1 *v1mocks.MockFullNode, v2 *v2mocks.MockFullNode)
+			call   func(a *Node) error
+		}{
+			{"v1", func(v1 *v1mocks.MockFullNode, _ *v2mocks.MockFullNode) {
+				v1.EXPECT().EthFeeHistory(gomock.Any(), jsonrpc.RawParams(raw)).Return(ethtypes.EthFeeHistory{}, nil)
+			}, func(a *Node) error { _, err := a.v1Proxy.EthFeeHistory(ctx, raw); return err }},
+			{"v2", func(_ *v1mocks.MockFullNode, v2 *v2mocks.MockFullNode) {
+				v2.EXPECT().EthFeeHistory(gomock.Any(), jsonrpc.RawParams(raw)).Return(ethtypes.EthFeeHistory{}, nil)
+			}, func(a *Node) error { _, err := a.v2Proxy.EthFeeHistory(ctx, raw); return err }},
+		} {
+			t.Run(v.name+"/"+tc.name, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				mockV1 := v1mocks.NewMockFullNode(ctrl)
+				mockV2 := v2mocks.NewMockFullNode(ctrl)
+				a := NewNode(mockV1, mockV2)
+				expectNetworkParams(mockV1, genesisTS)
 				if tc.wantErr == "" {
 					v.expect(mockV1, mockV2)
 				}
@@ -1009,6 +1065,55 @@ func TestV1GatewayStateReplayEmptyKeyLookback(t *testing.T) {
 	})
 }
 
+// TestV1GatewayMinerGetBaseInfoLookback checks that the round passed to
+// MinerGetBaseInfo is held to the lookback bound, not just the tipset key.
+func TestV1GatewayMinerGetBaseInfoLookback(t *testing.T) {
+	ctx := context.Background()
+
+	// Height 1 is older than the default lookback bound; height 15 is within it.
+	lookbackTimestamp := uint64(time.Now().Unix()) - uint64(DefaultMaxLookbackDuration.Seconds())
+	tss := generateTipSets(15, lookbackTimestamp-buildconstants.BlockDelaySecs*10)
+	genesisTS := tss[0].MinTimestamp()
+	head := tss[len(tss)-1]
+	cur := abi.ChainEpoch(time.Since(time.Unix(int64(genesisTS), 0)) / (time.Duration(buildconstants.BlockDelaySecs) * time.Second))
+
+	maddr, err := address.NewIDAddress(1000)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name    string
+		h       abi.ChainEpoch
+		wantErr string
+	}{
+		{name: "old round", h: 1, wantErr: "lookbacks of more than"},
+		{name: "negative round", h: -1, wantErr: "negative height"},
+		{name: "future round", h: cur + 10, wantErr: "tipset height in future"},
+		{name: "next round", h: head.Height() + 1},
+		{name: "current round after null rounds", h: cur + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+			mockV1 := v1mocks.NewMockFullNode(ctrl)
+			a := NewNode(mockV1, v2mocks.NewMockFullNode(ctrl))
+			expectNetworkParams(mockV1, genesisTS)
+			mockV1.EXPECT().ChainGetTipSet(gomock.Any(), head.Key()).Return(head, nil)
+			want := &api.MiningBaseInfo{}
+			if tc.wantErr == "" {
+				mockV1.EXPECT().MinerGetBaseInfo(gomock.Any(), maddr, tc.h, head.Key()).Return(want, nil)
+			}
+
+			got, err := a.v1Proxy.MinerGetBaseInfo(ctx, maddr, tc.h, head.Key())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+			}
+		})
+	}
+}
+
 // TestGatewayInterfacesDoNotExposeLimitedOrUntrusted asserts the invariant
 // that neither Gateway interface exposes a `*Limited` or `*Untrusted` method
 // variant. Those variants exist on FullNode for internal use by the gateway
@@ -1239,6 +1344,89 @@ func TestGatewayEthSubscribeRemovesSinkOnConnectionClose(t *testing.T) {
 				t.Fatal("subscription was not unsubscribed on connection close")
 			}
 			require.Eventually(t, func() bool { return sinks(tc.subs) == 0 }, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestGatewayEthFilterUninstalledOnConnectionClose(t *testing.T) {
+	ctx := context.Background()
+
+	ctrl := gomock.NewController(t)
+	mockV1 := v1mocks.NewMockFullNode(ctrl)
+	mockV2 := v2mocks.NewMockFullNode(ctrl)
+
+	// The health handlers poll the node in the background.
+	notSupported := errors.New("not supported")
+	mockV1.EXPECT().ChainNotify(gomock.Any()).Return(nil, notSupported).AnyTimes()
+	mockV1.EXPECT().NetAutoNatStatus(gomock.Any()).Return(api.NatInfo{}, notSupported).AnyTimes()
+	mockV1.EXPECT().NodeStatus(gomock.Any(), gomock.Any()).Return(api.NodeStatus{}, notSupported).AnyTimes()
+
+	h, err := Handler(NewNode(mockV1, mockV2))
+	require.NoError(t, err)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	wsAddr := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// The node only sees the uninstall if it is sent on a live context.
+	uninstall := func(uninstalled chan error) func(context.Context, ethtypes.EthFilterID) (bool, error) {
+		return func(ctx context.Context, _ ethtypes.EthFilterID) (bool, error) {
+			uninstalled <- ctx.Err()
+			return true, nil
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		expect  func(id ethtypes.EthFilterID, uninstalled chan error)
+		install func() (ethtypes.EthFilterID, jsonrpc.ClientCloser, error)
+	}{
+		{
+			name: "v1",
+			expect: func(id ethtypes.EthFilterID, uninstalled chan error) {
+				mockV1.EXPECT().EthNewBlockFilter(gomock.Any()).Return(id, nil)
+				mockV1.EXPECT().EthUninstallFilter(gomock.Any(), id).DoAndReturn(uninstall(uninstalled))
+			},
+			install: func() (ethtypes.EthFilterID, jsonrpc.ClientCloser, error) {
+				gw, closer, err := client.NewGatewayRPCV1(ctx, wsAddr+"/rpc/v1", nil)
+				if err != nil {
+					return ethtypes.EthFilterID{}, nil, err
+				}
+				id, err := gw.EthNewBlockFilter(ctx)
+				return id, closer, err
+			},
+		},
+		{
+			name: "v2",
+			expect: func(id ethtypes.EthFilterID, uninstalled chan error) {
+				mockV2.EXPECT().EthNewBlockFilter(gomock.Any()).Return(id, nil)
+				mockV2.EXPECT().EthUninstallFilter(gomock.Any(), id).DoAndReturn(uninstall(uninstalled))
+			},
+			install: func() (ethtypes.EthFilterID, jsonrpc.ClientCloser, error) {
+				gw, closer, err := client.NewGatewayRPCV2(ctx, wsAddr+"/rpc/v2", nil)
+				if err != nil {
+					return ethtypes.EthFilterID{}, nil, err
+				}
+				id, err := gw.EthNewBlockFilter(ctx)
+				return id, closer, err
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := ethtypes.EthFilterID{1}
+			uninstalled := make(chan error, 1)
+			tc.expect(id, uninstalled)
+
+			got, closer, err := tc.install()
+			require.NoError(t, err)
+			require.Equal(t, id, got)
+
+			closer()
+			select {
+			case err := <-uninstalled:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("filter was not uninstalled on connection close")
+			}
 		})
 	}
 }
